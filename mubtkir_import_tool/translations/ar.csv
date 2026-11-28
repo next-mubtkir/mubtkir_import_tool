@@ -166,3 +166,4 @@ Stop signal sent to import job.,تم إرسال أمر إيقاف مهمة ال�
 Please save the document first to enable Validate and Start Import buttons.,يرجى حفظ المستند أولاً لتفعيل أزرار الفحص وبدء الاستيراد.
 Are you sure you want to stop the running import?,هل أنت متأكد من إيقاف عملية الاستيراد الجارية؟
 {0} (Occurred {1} times),{0} (تكرر {1} مرة)
+"{0} '{1}' does not exist in ERPNext. Please import {0}s first.",{0} '{1}' غير موجود في النظام. يرجى استيراد {0}ين أولاً.

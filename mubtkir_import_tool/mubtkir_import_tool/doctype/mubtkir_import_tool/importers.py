@@ -10,6 +10,7 @@ from .daftra_parser import (
 	detect_row_tax_inclusive,
 	is_return_invoice_row,
 	load_daftra_source,
+	normalize_numeric_id,
 	parse_date_str,
 )
 
@@ -72,68 +73,33 @@ def _get_naming_series_options(target_doctype: str) -> list[str]:
 	return [opt.strip() for opt in field.options.splitlines() if opt.strip()]
 
 
-def _ensure_year_naming_series(target_doctype: str, years: set[str], is_return: bool = False) -> list[str]:
-	"""
-	Ensure explicit year-based naming_series options (e.g. ACC-PINV-.2025.-) exist on target_doctype.
-	Note: ERPNext's .YYYY. token uses current system year (2026), not posting_date, so explicit year
-	series are required for historical invoices.
-	"""
-	options = _get_naming_series_options(target_doctype)
-
-	prefix = "ACC-SINV" if target_doctype == "Sales Invoice" else "ACC-PINV"
-	if is_return:
-		prefix = f"{prefix}-RET"
-
-	missing_series = []
-	for yr in sorted(y for y in years if y and len(y) == 4 and y.isdigit()):
-		if not any(yr in opt for opt in options):
-			missing_series.append(f"{prefix}-.{yr}.-")
-
-	if not missing_series:
-		return options
-
-	new_options = options + missing_series
-	options_str = "\n".join(new_options)
-
-	ps_name = frappe.db.get_value(
-		"Property Setter",
-		{"doc_type": target_doctype, "field_name": "naming_series", "property": "options"},
-		"name",
-	)
-	if ps_name:
-		frappe.db.set_value("Property Setter", ps_name, "value", options_str)
-	else:
-		frappe.get_doc({
-			"doctype": "Property Setter",
-			"doctype_or_field": "DocField",
-			"doc_type": target_doctype,
-			"field_name": "naming_series",
-			"property": "options",
-			"property_type": "Text",
-			"value": options_str,
-		}).insert(ignore_permissions=True)
-
-	frappe.clear_cache(doctype=target_doctype)
-	return new_options
-
-
 def _pick_naming_series_by_year(options: list[str], posting_date: str, is_return: bool = False) -> str | None:
-	"""Pick an explicit year naming_series matching the invoice's posting_date year (e.g. 2025 vs 2026)."""
-	if not options or not posting_date or len(posting_date) < 4:
+	"""Pick an existing naming_series configured in the system matching return/year/pattern without modifying system options."""
+	if not options:
 		return None
-	year = posting_date[:4]
-	year_matches = [opt for opt in options if year in opt]
-	if not year_matches:
-		return None
-	if is_return:
-		ret_matches = [opt for opt in year_matches if any(k in opt.upper() for k in ("RET", "CR", "DR", "CN", "DN"))]
-		if ret_matches:
-			return ret_matches[0]
+
+	ret_tokens = ("RET", "CR", "DR", "CN", "DN")
+	ret_matches = [opt for opt in options if any(k in opt.upper() for k in ret_tokens)]
+	non_ret = [opt for opt in options if not any(k in opt.upper() for k in ret_tokens)]
+
+	if is_return and ret_matches:
+		pool = ret_matches
+	elif not is_return and non_ret:
+		pool = non_ret
 	else:
-		non_ret = [opt for opt in year_matches if not any(k in opt.upper() for k in ("RET", "CR", "DR", "CN", "DN"))]
-		if non_ret:
-			return non_ret[0]
-	return year_matches[0]
+		pool = options
+
+	year = posting_date[:4] if posting_date and len(posting_date) >= 4 and posting_date[:4].isdigit() else ""
+	if year:
+		year_matches = [opt for opt in pool if year in opt]
+		if year_matches:
+			return year_matches[0]
+
+	dynamic_year_matches = [opt for opt in pool if ".YYYY." in opt.upper() or ".YY." in opt.upper()]
+	if dynamic_year_matches:
+		return dynamic_year_matches[0]
+
+	return pool[0]
 
 
 def _ensure_fiscal_years(company: str, years: set[str]):
@@ -280,11 +246,32 @@ def import_items(main_file_path: str, child_file_path: str | None = None, skip_e
 	return {"total": total, "imported": imported, "skipped": skipped, "failed": failed, "logs": logs}
 
 
-def import_customers(main_file_path: str, child_file_path: str | None = None, skip_existing: bool = True, customer_group: str | None = None, progress_cb=None, should_stop_cb=None) -> dict:
+def _build_party_lookup(party_type: str) -> dict[str, str]:
+	"""Map both docname and customer_name/supplier_name (exact & stripped lower) to Party.name."""
+	name_field = "customer_name" if party_type == "Customer" else "supplier_name"
+	lookup: dict[str, str] = {}
+	for row in frappe.get_all(party_type, fields=["name", name_field]):
+		lookup[row.name] = row.name
+		lookup[row.name.strip().lower()] = row.name
+		display = (row.get(name_field) or "").strip()
+		if display:
+			lookup[display] = row.name
+			lookup[display.lower()] = row.name
+	return lookup
+
+
+def import_customers(
+	main_file_path: str,
+	child_file_path: str | None = None,
+	skip_existing: bool = True,
+	customer_group: str | None = None,
+	progress_cb=None,
+	should_stop_cb=None,
+) -> dict:
 	"""Import Daftra Clients (+ Client_contacts) into ERPNext Customer DocType."""
 	_mh, rows, _ch, contact_rows = load_daftra_source("Customer", main_file_path, child_file_path)
 	contacts_by_no = {c.get("ClientNumber", ""): c for c in contact_rows if c.get("ClientNumber")}
-	existing_names = set(frappe.get_all("Customer", pluck="name"))
+	party_lookup = _build_party_lookup("Customer")
 	default_group = customer_group or _resolve_default_link(
 		"Customer Group", "Selling Settings", "customer_group", ("Commercial", "Individual", "تجاري", "أفراد")
 	)
@@ -312,15 +299,16 @@ def import_customers(main_file_path: str, child_file_path: str | None = None, sk
 			})
 			continue
 
-		if cust_name in existing_names and skip_existing:
+		existing_docname = party_lookup.get(cust_name) or party_lookup.get(cust_name.strip().lower())
+		if existing_docname and skip_existing:
 			skipped += 1
 			continue
 
 		sp = f"imp_cust_{idx}"
 		frappe.db.savepoint(sp)
 		try:
-			if cust_name in existing_names:
-				doc = frappe.get_doc("Customer", cust_name)
+			if existing_docname:
+				doc = frappe.get_doc("Customer", existing_docname)
 			else:
 				doc = frappe.new_doc("Customer")
 				doc.customer_name = cust_name
@@ -328,9 +316,13 @@ def import_customers(main_file_path: str, child_file_path: str | None = None, sk
 				doc.customer_group = default_group
 				doc.territory = default_territory
 
-			tax_id = row.get("BusinessNumber1") or ""
-			if tax_id:
-				doc.tax_id = tax_id
+			tax_id = normalize_numeric_id(row.get("BusinessNumber1") or "")
+			if tax_id and doc.meta.has_field("custom_vat_registration_number"):
+				doc.custom_vat_registration_number = tax_id
+
+			cr_no = normalize_numeric_id(row.get("BusinessNumber2") or "")
+			if cr_no and doc.meta.has_field("custom_commercial_register_no"):
+				doc.custom_commercial_register_no = cr_no
 
 			contact = contacts_by_no.get(row.get("ClientNumber", ""), {})
 			email = row.get("Email") or contact.get("Email") or ""
@@ -341,7 +333,9 @@ def import_customers(main_file_path: str, child_file_path: str | None = None, sk
 				doc.mobile_no = mobile
 
 			doc.save(ignore_permissions=True)
-			existing_names.add(doc.name)
+			party_lookup[doc.name] = doc.name
+			party_lookup[cust_name] = doc.name
+			party_lookup[cust_name.strip().lower()] = doc.name
 			imported += 1
 		except Exception as exc:
 			_safe_rollback(sp)
@@ -363,11 +357,18 @@ def import_customers(main_file_path: str, child_file_path: str | None = None, sk
 	return {"total": total, "imported": imported, "skipped": skipped, "failed": failed, "logs": logs}
 
 
-def import_suppliers(main_file_path: str, child_file_path: str | None = None, skip_existing: bool = True, supplier_group: str | None = None, progress_cb=None, should_stop_cb=None) -> dict:
+def import_suppliers(
+	main_file_path: str,
+	child_file_path: str | None = None,
+	skip_existing: bool = True,
+	supplier_group: str | None = None,
+	progress_cb=None,
+	should_stop_cb=None,
+) -> dict:
 	"""Import Daftra Suppliers (+ Supplier_contacts) into ERPNext Supplier DocType."""
 	_mh, rows, _ch, contact_rows = load_daftra_source("Supplier", main_file_path, child_file_path)
 	contacts_by_no = {c.get("supplier_number", ""): c for c in contact_rows if c.get("supplier_number")}
-	existing_names = set(frappe.get_all("Supplier", pluck="name"))
+	party_lookup = _build_party_lookup("Supplier")
 	default_group = supplier_group or _resolve_default_link(
 		"Supplier Group", "Buying Settings", "supplier_group", ("All Supplier Groups", "جميع مجموعات الموردين")
 	)
@@ -392,15 +393,16 @@ def import_suppliers(main_file_path: str, child_file_path: str | None = None, sk
 			})
 			continue
 
-		if sup_name in existing_names and skip_existing:
+		existing_docname = party_lookup.get(sup_name) or party_lookup.get(sup_name.strip().lower())
+		if existing_docname and skip_existing:
 			skipped += 1
 			continue
 
 		sp = f"imp_sup_{idx}"
 		frappe.db.savepoint(sp)
 		try:
-			if sup_name in existing_names:
-				doc = frappe.get_doc("Supplier", sup_name)
+			if existing_docname:
+				doc = frappe.get_doc("Supplier", existing_docname)
 			else:
 				doc = frappe.new_doc("Supplier")
 				doc.supplier_name = sup_name
@@ -410,8 +412,10 @@ def import_suppliers(main_file_path: str, child_file_path: str | None = None, sk
 			country = _get_country_name(row.get("CountryCode", ""))
 			if country:
 				doc.country = country
-			if row.get("bn1"):
-				doc.tax_id = row.get("bn1")
+
+			tax_id = normalize_numeric_id(row.get("bn1") or row.get("BusinessNumber1") or "")
+			if tax_id:
+				doc.tax_id = tax_id
 
 			contact = contacts_by_no.get(row.get("SupplierNumber", ""), {})
 			email = row.get("Email") or contact.get("email") or ""
@@ -422,7 +426,9 @@ def import_suppliers(main_file_path: str, child_file_path: str | None = None, sk
 				doc.mobile_no = mobile
 
 			doc.save(ignore_permissions=True)
-			existing_names.add(doc.name)
+			party_lookup[doc.name] = doc.name
+			party_lookup[sup_name] = doc.name
+			party_lookup[sup_name.strip().lower()] = doc.name
 			imported += 1
 		except Exception as exc:
 			_safe_rollback(sp)
@@ -452,39 +458,6 @@ def _build_item_lookup() -> dict[str, str]:
 		if row.item_name:
 			lookup[row.item_name.strip()] = row.name
 	return lookup
-
-
-def _ensure_party(
-	party_type: str,
-	party_name: str,
-	existing_parties: set[str],
-	country_code: str = "",
-	party_group: str | None = None,
-) -> str:
-	if party_name in existing_parties:
-		return party_name
-	doc = frappe.new_doc(party_type)
-	if party_type == "Customer":
-		doc.customer_name = party_name[:140]
-		doc.customer_type = "Company"
-		doc.customer_group = party_group or _resolve_default_link(
-			"Customer Group", "Selling Settings", "customer_group", ("Commercial", "Individual", "تجاري", "أفراد")
-		)
-		doc.territory = _resolve_default_link(
-			"Territory", "Selling Settings", "territory", ("Saudi Arabia", "المملكة العربية السعودية", "Rest Of The World")
-		)
-	else:
-		doc.supplier_name = party_name[:140]
-		doc.supplier_type = "Company"
-		doc.supplier_group = party_group or _resolve_default_link(
-			"Supplier Group", "Buying Settings", "supplier_group", ("All Supplier Groups", "جميع مجموعات الموردين")
-		)
-		country = _get_country_name(country_code)
-		if country:
-			doc.country = country
-	doc.insert(ignore_permissions=True)
-	existing_parties.add(doc.name)
-	return doc.name
 
 
 def import_invoices(
@@ -556,12 +529,11 @@ def import_invoices(
 	):
 		existing_map[r.get(ref_field)] = r.name
 
-	existing_parties = set(frappe.get_all(party_type, pluck="name"))
+	party_lookup = _build_party_lookup(party_type)
 	item_lookup = _build_item_lookup()
 	default_item_group = default_item_group or _resolve_default_link(
 		"Item Group", "Stock Settings", "item_group", ("All Item Groups", "جميع مجموعات الأصناف", "Products", "المنتجات")
 	)
-	party_group = default_customer_group if party_type == "Customer" else default_supplier_group
 	default_uom = _resolve_default_link(
 		"UOM", "Stock Settings", "stock_uom", ("Nos", "وحدة", "Unit", "Piece")
 	)
@@ -572,9 +544,7 @@ def import_invoices(
 		for d in [parse_date_str(r.get("Date"))]
 		if d and len(d) >= 4
 	}
-	naming_series_options = _ensure_year_naming_series(
-		target_doctype, invoice_years, is_return=force_return
-	)
+	naming_series_options = _get_naming_series_options(target_doctype)
 	_ensure_fiscal_years(company, invoice_years)
 
 	imported = 0
@@ -617,12 +587,14 @@ def import_invoices(
 		sp = f"imp_inv_{idx}"
 		frappe.db.savepoint(sp)
 		newly_created_items: list[tuple[str, str]] = []
-		newly_created_party: str | None = None
 		try:
-			was_existing_party = party_name in existing_parties
-			party = _ensure_party(party_type, party_name, existing_parties, inv_row.get(country_col, ""), party_group=party_group)
-			if not was_existing_party:
-				newly_created_party = party_name
+			party = party_lookup.get(party_name) or party_lookup.get(party_name.strip().lower())
+			if not party:
+				frappe.throw(
+					_("{0} '{1}' does not exist in ERPNext. Please import {0}s first.").format(
+						_(party_type), party_name
+					)
+				)
 
 			doc = frappe.new_doc(target_doctype)
 			doc.company = company
@@ -814,12 +786,10 @@ def import_invoices(
 			imported += 1
 		except Exception as exc:
 			_safe_rollback(sp)
-			# Evict any items/party created inside the rolled-back savepoint so they are not poisoned in cache
+			# Evict any items created inside the rolled-back savepoint so they are not poisoned in cache
 			for lbl, ncode in newly_created_items:
 				item_lookup.pop(lbl, None)
 				item_lookup.pop(ncode, None)
-			if newly_created_party:
-				existing_parties.discard(newly_created_party)
 			failed += 1
 			logs.append({
 				"stage": _(stage),

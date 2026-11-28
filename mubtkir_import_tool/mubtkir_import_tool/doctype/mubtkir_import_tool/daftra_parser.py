@@ -4,8 +4,10 @@
 import csv
 import io
 import os
+import re
 import zipfile
 from datetime import date, datetime
+from decimal import Decimal
 
 from frappe import _
 from frappe.utils import flt
@@ -20,6 +22,21 @@ def clean_cell(value) -> str:
 	text = str(value).replace("\ufeff", "").strip()
 	if len(text) >= 2 and text.startswith('"') and text.endswith('"'):
 		text = text[1:-1].strip()
+	return text
+
+
+def normalize_numeric_id(value) -> str:
+	"""Convert numeric/scientific-notation IDs (e.g. VAT/CR numbers from CSV/Excel) to clean integer strings."""
+	text = clean_cell(value)
+	if not text:
+		return ""
+	if re.fullmatch(r"[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", text):
+		try:
+			d = Decimal(text)
+			if d == d.to_integral_value():
+				return format(d.quantize(Decimal(1)), "f")
+		except Exception:
+			pass
 	return text
 
 
