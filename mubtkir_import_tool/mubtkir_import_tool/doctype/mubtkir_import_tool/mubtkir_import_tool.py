@@ -407,14 +407,20 @@ class MubtkirImportTool(Document):
 
 
 def _signal_stop_job(docname: str):
-	"""Set Redis stop flag and send RQ stop command if the background job is active."""
+	"""Set Redis stop flag and send RQ stop command to this or any active mubtkir_import job."""
 	frappe.cache().set_value(f"mubtkir_import_stop_{docname}", 1, expires_in_sec=3600)
 	try:
 		from rq.command import send_stop_job_command
-		from frappe.utils.background_jobs import get_redis_conn
+		from rq.registry import StartedJobRegistry
+		from frappe.utils.background_jobs import get_queue, get_redis_conn
 
 		conn = get_redis_conn()
-		for jid in (f"{frappe.local.site}::mubtkir_import_{docname}", f"mubtkir_import_{docname}"):
+		target_ids = {f"{frappe.local.site}::mubtkir_import_{docname}", f"mubtkir_import_{docname}"}
+		q = get_queue("long")
+		for jid in StartedJobRegistry(queue=q).get_job_ids():
+			if jid in target_ids or f"{frappe.local.site}::mubtkir_import_" in jid or jid.startswith("mubtkir_import_"):
+				target_ids.add(jid)
+		for jid in target_ids:
 			try:
 				send_stop_job_command(conn, jid)
 			except Exception:
