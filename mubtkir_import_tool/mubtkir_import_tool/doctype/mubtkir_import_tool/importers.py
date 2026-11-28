@@ -176,6 +176,8 @@ def import_items(main_file_path: str, child_file_path: str | None = None, skip_e
 	total = len(rows)
 
 	for idx, row in enumerate(rows, start=1):
+		if should_stop_cb and should_stop_cb():
+			break
 		code = (row.get("ProductCode") or row.get("Name") or "")[:140]
 		name = (row.get("Name") or code)[:140]
 		if not code:
@@ -286,6 +288,8 @@ def import_customers(
 	total = len(rows)
 
 	for idx, row in enumerate(rows, start=1):
+		if should_stop_cb and should_stop_cb():
+			break
 		cust_name = (row.get("BusinessName") or f"{row.get('FirstName', '')} {row.get('LastName', '')}".strip())[:140]
 		ref = row.get("ClientNumber") or cust_name
 		if not cust_name:
@@ -380,6 +384,8 @@ def import_suppliers(
 	total = len(rows)
 
 	for idx, row in enumerate(rows, start=1):
+		if should_stop_cb and should_stop_cb():
+			break
 		sup_name = (row.get("BusinessName") or f"{row.get('FirstName', '')} {row.get('LastName', '')}".strip())[:140]
 		ref = row.get("SupplierNumber") or sup_name
 		if not sup_name:
@@ -554,6 +560,8 @@ def import_invoices(
 	total = len(main_rows)
 
 	for idx, inv_row in enumerate(main_rows, start=1):
+		if should_stop_cb and should_stop_cb():
+			break
 		if max_records > 0 and imported >= max_records:
 			break
 		inv_no = inv_row.get(no_col, "")

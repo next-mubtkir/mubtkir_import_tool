@@ -196,9 +196,14 @@ class MubtkirImportTool(Document):
 		if not self.has_permission("write"):
 			frappe.throw(_("Not permitted to stop import."), frappe.PermissionError)
 		frappe.cache().set_value(f"mubtkir_import_stop_{self.name}", 1, expires_in_sec=3600)
+		frappe.db.set_value(self.doctype, self.name, "status", "Stopped on Stage Error", update_modified=False)
+		frappe.db.commit()
 		self.status = "Stopped on Stage Error"
-		self.save()
 		return {"status": self.status, "message": _("Stop signal sent to import job.")}
+
+	def on_trash(self):
+		"""Stop any running background import job if the import document is deleted."""
+		frappe.cache().set_value(f"mubtkir_import_stop_{self.name}", 1, expires_in_sec=3600)
 
 	def run_import_job(self):
 		"""Background worker method executing stages in strict dependency order."""
@@ -255,7 +260,10 @@ class MubtkirImportTool(Document):
 					)
 
 				def should_stop():
-					return bool(frappe.cache().get_value(f"mubtkir_import_stop_{self.name}"))
+					if frappe.cache().get_value(f"mubtkir_import_stop_{self.name}"):
+						return True
+					status = frappe.db.get_value(self.doctype, self.name, "status")
+					return status is None or status == "Stopped on Stage Error"
 
 				if stage == "Item":
 					res = import_items(
@@ -334,40 +342,42 @@ class MubtkirImportTool(Document):
 				summary_lines.append(stage_line)
 
 				# Persist per-stage progress & logs immediately so errors are visible right away
-				self.reload()
-				result_field = stage_field_map.get(stage)
-				if result_field:
-					self.set(result_field, stage_line)
-				self.total_records = total_records
-				self.imported_records = total_imported
-				self.skipped_records = total_skipped
-				self.failed_records = total_failed
-				self.validation_summary = "\n".join(summary_lines)
-				self.set("import_logs", [])
-				self._append_logs(all_logs)
-				self.save(ignore_permissions=True)
-				frappe.db.commit()
+				if frappe.db.exists(self.doctype, self.name):
+					self.reload()
+					result_field = stage_field_map.get(stage)
+					if result_field:
+						self.set(result_field, stage_line)
+					self.total_records = total_records
+					self.imported_records = total_imported
+					self.skipped_records = total_skipped
+					self.failed_records = total_failed
+					self.validation_summary = "\n".join(summary_lines)
+					self.set("import_logs", [])
+					self._append_logs(all_logs)
+					self.save(ignore_permissions=True)
+					frappe.db.commit()
 
-				# Notify UI immediately so the user sees stage results & errors live while next stage runs
-				frappe.publish_realtime(
-					"mubtkir_import_progress",
-					{"docname": self.name, "stage_done": True},
-					user=self.modified_by,
-				)
+					# Notify UI immediately so the user sees stage results & errors live while next stage runs
+					frappe.publish_realtime(
+						"mubtkir_import_progress",
+						{"docname": self.name, "stage_done": True},
+						user=self.modified_by,
+					)
 
 				if should_stop() or (self.stop_on_stage_error and res["failed"] > 0):
 					stopped_early = True
 					break
 
-			self.reload()
-			if stopped_early:
-				self.status = "Stopped on Stage Error"
-			elif total_failed > 0:
-				self.status = "Completed with Errors"
-			else:
-				self.status = "Completed"
-			self.save(ignore_permissions=True)
-			frappe.db.commit()
+			if frappe.db.exists(self.doctype, self.name):
+				self.reload()
+				if stopped_early:
+					self.status = "Stopped on Stage Error"
+				elif total_failed > 0:
+					self.status = "Completed with Errors"
+				else:
+					self.status = "Completed"
+				self.save(ignore_permissions=True)
+				frappe.db.commit()
 		except Exception as exc:
 			frappe.log_error(frappe.get_traceback(), f"Mubtkir Import Failed: {self.name}")
 			self.reload()
