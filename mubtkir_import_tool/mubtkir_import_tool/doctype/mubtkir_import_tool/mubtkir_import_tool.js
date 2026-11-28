@@ -67,8 +67,8 @@ function run_start_import(frm) {
 function run_stop_import(frm) {
 	frappe.confirm(__("Are you sure you want to stop the running import?"), () => {
 		frappe.call({
-			method: "stop_import",
-			doc: frm.doc,
+			method: "mubtkir_import_tool.mubtkir_import_tool.doctype.mubtkir_import_tool.mubtkir_import_tool.force_stop_import",
+			args: { docname: frm.doc.name },
 			freeze: true,
 			callback() {
 				frm.reload_doc();

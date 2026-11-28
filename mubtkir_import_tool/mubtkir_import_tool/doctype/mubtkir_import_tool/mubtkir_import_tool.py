@@ -209,17 +209,11 @@ class MubtkirImportTool(Document):
 	@frappe.whitelist()
 	def stop_import(self):
 		"""Signal the running background import job to stop and reset status."""
-		if not self.has_permission("write"):
-			frappe.throw(_("Not permitted to stop import."), frappe.PermissionError)
-		frappe.cache().set_value(f"mubtkir_import_stop_{self.name}", 1, expires_in_sec=3600)
-		frappe.db.set_value(self.doctype, self.name, "status", "Stopped on Stage Error", update_modified=False)
-		frappe.db.commit()
-		self.status = "Stopped on Stage Error"
-		return {"status": self.status, "message": _("Stop signal sent to import job.")}
+		return force_stop_import(self.name)
 
 	def on_trash(self):
 		"""Stop any running background import job if the import document is deleted."""
-		frappe.cache().set_value(f"mubtkir_import_stop_{self.name}", 1, expires_in_sec=3600)
+		_signal_stop_job(self.name)
 
 	def run_import_job(self):
 		"""Background worker method executing stages in strict dependency order."""
@@ -410,3 +404,32 @@ class MubtkirImportTool(Document):
 				{"docname": self.name, "done": True},
 				user=self.modified_by,
 			)
+
+
+def _signal_stop_job(docname: str):
+	"""Set Redis stop flag and send RQ stop command if the background job is active."""
+	frappe.cache().set_value(f"mubtkir_import_stop_{docname}", 1, expires_in_sec=3600)
+	try:
+		from rq.command import send_stop_job_command
+		from frappe.utils.background_jobs import get_redis_conn
+
+		conn = get_redis_conn()
+		for jid in (f"{frappe.local.site}::mubtkir_import_{docname}", f"mubtkir_import_{docname}"):
+			try:
+				send_stop_job_command(conn, jid)
+			except Exception:
+				pass
+	except Exception:
+		pass
+
+
+@frappe.whitelist()
+def force_stop_import(docname: str):
+	"""Immediately signal the running import job to stop without requiring full doc payload."""
+	if not frappe.has_permission("Mubtkir Import Tool", "write", doc=docname):
+		frappe.throw(_("Not permitted to stop import."), frappe.PermissionError)
+	_signal_stop_job(docname)
+	if frappe.db.exists("Mubtkir Import Tool", docname):
+		frappe.db.set_value("Mubtkir Import Tool", docname, "status", "Stopped on Stage Error", update_modified=False)
+		frappe.db.commit()
+	return {"status": "Stopped on Stage Error", "message": _("Stop signal sent to import job.")}
