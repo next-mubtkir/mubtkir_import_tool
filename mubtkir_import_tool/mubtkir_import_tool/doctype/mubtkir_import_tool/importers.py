@@ -530,13 +530,24 @@ def import_suppliers(
 	return {"total": total, "imported": imported, "skipped": skipped, "failed": failed, "logs": logs}
 
 
+def _normalize_label(text: str) -> str:
+	return " ".join((text or "").split()).lower()
+
+
 def _build_item_lookup() -> dict[str, str]:
-	"""Map both item_code and item_name to Item.name for fast O(1) lookup."""
+	"""Map both item_code and item_name (exact & normalized) to Item.name for fast O(1) lookup."""
 	lookup: dict[str, str] = {}
 	for row in frappe.get_all("Item", fields=["name", "item_name"]):
 		lookup[row.name] = row.name
+		norm_code = _normalize_label(row.name)
+		if norm_code:
+			lookup.setdefault(norm_code, row.name)
 		if row.item_name:
-			lookup[row.item_name.strip()] = row.name
+			stripped = row.item_name.strip()
+			lookup.setdefault(stripped, row.name)
+			norm_name = _normalize_label(stripped)
+			if norm_name:
+				lookup.setdefault(norm_name, row.name)
 	return lookup
 
 
@@ -672,7 +683,6 @@ def import_invoices(
 
 		sp = f"imp_inv_{idx}"
 		frappe.db.savepoint(sp)
-		newly_created_items: list[tuple[str, str]] = []
 		try:
 			party = party_lookup.get(party_name) or party_lookup.get(party_name.strip().lower())
 			if not party:
@@ -748,23 +758,11 @@ def import_invoices(
 				inc_rate = flt(sub / qty, 9) if qty else 0.0
 
 				item_label = (item_row.get("item") or "").strip()
-				item_code = item_lookup.get(item_label)
+				item_code = item_lookup.get(item_label) or item_lookup.get(_normalize_label(item_label))
 				if not item_code:
-					new_code = item_label[:140]
-					if not frappe.db.exists("Item", new_code):
-						new_item = frappe.new_doc("Item")
-						new_item.item_code = new_code
-						new_item.item_name = new_code
-						new_item.item_group = default_item_group
-						new_item.stock_uom = default_uom
-						new_item.standard_rate = flt(net_rate, 4)
-						new_item.valuation_rate = flt(net_rate, 4) or 0.01
-						new_item.description = item_row.get("description") or new_code
-						new_item.insert(ignore_permissions=True)
-					item_code = new_code
-					item_lookup[item_label] = item_code
-					item_lookup[new_code] = item_code
-					newly_created_items.append((item_label, new_code))
+					frappe.throw(
+						_("Item '{0}' does not exist in ERPNext. Please import Items first.").format(item_label)
+					)
 
 				row_tax_rates.add(flt(t1_val + t2_val, 4))
 				row_inclusive_flags.add(is_inc)
@@ -877,10 +875,6 @@ def import_invoices(
 			imported += 1
 		except Exception as exc:
 			_safe_rollback(sp)
-			# Evict any items created inside the rolled-back savepoint so they are not poisoned in cache
-			for lbl, ncode in newly_created_items:
-				item_lookup.pop(lbl, None)
-				item_lookup.pop(ncode, None)
 			failed += 1
 			logs.append({
 				"stage": _(stage),

@@ -174,3 +174,4 @@ Missing Naming Series on {0} for year {1}. Please configure Naming Series before
 No Naming Series configured for {0}. Please configure Naming Series before importing.,لا توجد أي تسلسلات مضبوطة لـ {0}. يرجى ضبط التسلسل قبل الاستيراد.
 Return,مرتجع
 Normal,عادي
+Item '{0}' does not exist in ERPNext. Please import Items first.,الصنف '{0}' غير موجود في النظام. يرجى استيراد الأصناف أولاً.
