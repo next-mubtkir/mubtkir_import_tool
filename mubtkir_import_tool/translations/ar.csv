@@ -167,3 +167,10 @@ Please save the document first to enable Validate and Start Import buttons.,ير
 Are you sure you want to stop the running import?,هل أنت متأكد من إيقاف عملية الاستيراد الجارية؟
 {0} (Occurred {1} times),{0} (تكرر {1} مرة)
 "{0} '{1}' does not exist in ERPNext. Please import {0}s first.",{0} '{1}' غير موجود في النظام. يرجى استيراد {0}ين أولاً.
+
+"Please configure and verify your Naming Series for all invoice years (including previous years) in Naming Series settings before starting the import.",يرجى تعديل ومراجعة تسلسل الفواتير (Naming Series) لجميع السنوات بما فيها السنوات السابقة قبل البدء في الاستيراد.
+Missing Naming Series on {0} ({1}) for year {2}. Please add a naming series for {2} in Naming Series settings before importing.,لا يوجد تسلسل مسجل في {0} ({1}) لسنة {2}. يرجى إضافة تسلسل لسنة {2} في إعدادات التسلسل (Naming Series) قبل الاستيراد.
+Missing Naming Series on {0} for year {1}. Please configure Naming Series before importing.,لا يوجد تسلسل مسجل في {0} لسنة {1}. يرجى ضبط التسلسل قبل الاستيراد.
+No Naming Series configured for {0}. Please configure Naming Series before importing.,لا توجد أي تسلسلات مضبوطة لـ {0}. يرجى ضبط التسلسل قبل الاستيراد.
+Return,مرتجع
+Normal,عادي

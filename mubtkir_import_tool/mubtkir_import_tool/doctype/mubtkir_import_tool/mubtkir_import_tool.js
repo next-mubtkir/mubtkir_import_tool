@@ -165,6 +165,8 @@ frappe.ui.form.on("Mubtkir Import Tool", {
 				<span style="font-weight: 600;">${__("1. Products (Items) -> 2. Customers & Suppliers -> 3. Purchase Invoices -> 4. Sales Invoices")}</span>
 				<br>
 				<small>${__("So you can easily restore the backup if needed.")}</small>
+				<br>
+				<strong style="color: #8a6d3b;">${__("Please configure and verify your Naming Series for all invoice years (including previous years) in Naming Series settings before starting the import.")}</strong>
 				${action_bar_html}
 			</div>
 		`;

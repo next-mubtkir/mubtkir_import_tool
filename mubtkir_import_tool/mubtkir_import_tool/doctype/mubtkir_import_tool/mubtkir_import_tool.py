@@ -15,6 +15,7 @@ from .importers import (
 	import_invoices,
 	import_items,
 	import_suppliers,
+	validate_invoice_naming_series,
 )
 
 MAX_LOG_ROWS = 5000
@@ -121,6 +122,15 @@ class MubtkirImportTool(Document):
 				tax_mode=self.tax_mode or "Both (Auto-detect per row)",
 				force_return=force_ret,
 			)
+			ns_errors = validate_invoice_naming_series(stage, main_path, child_path, force_return=force_ret)
+			for ns_err in ns_errors:
+				res["logs"].append({
+					"stage": _(stage),
+					"row_number": 0,
+					"reference_no": "",
+					"severity": "Error",
+					"message": ns_err,
+				})
 			total_all += res["total_records"]
 			valid_all += res["valid_records"]
 			stage_errors = sum(1 for l in res["logs"] if l["severity"] == "Error")
@@ -159,6 +169,12 @@ class MubtkirImportTool(Document):
 			frappe.throw(_("Please select a Sales Taxes and Charges Template before importing Sales Invoices."))
 		if ({"Purchase Invoice", "Purchase Return"} & stage_names) and not self.purchase_taxes_and_charges:
 			frappe.throw(_("Please select a Purchase Taxes and Charges Template before importing Purchase Invoices."))
+
+		ns_errors: list[str] = []
+		for stage, main_path, child_path, force_ret in stages:
+			ns_errors.extend(validate_invoice_naming_series(stage, main_path, child_path, force_return=force_ret))
+		if ns_errors:
+			frappe.throw("<br>".join(ns_errors))
 
 		self.status = "Importing"
 		self.imported_records = 0

@@ -1,6 +1,8 @@
 # Copyright (c) 2026, Nextash and contributors
 # For license information, please see license.txt
 
+from datetime import date
+
 import frappe
 from frappe import _
 from frappe.utils import flt
@@ -74,7 +76,7 @@ def _get_naming_series_options(target_doctype: str) -> list[str]:
 
 
 def _pick_naming_series_by_year(options: list[str], posting_date: str, is_return: bool = False) -> str | None:
-	"""Pick an existing naming_series configured in the system matching return/year/pattern without modifying system options."""
+	"""Pick an existing naming_series configured in the system matching return and posting_date year."""
 	if not options:
 		return None
 
@@ -95,11 +97,59 @@ def _pick_naming_series_by_year(options: list[str], posting_date: str, is_return
 		if year_matches:
 			return year_matches[0]
 
+		current_year = str(date.today().year)
+		if year == current_year:
+			dynamic_year_matches = [opt for opt in pool if ".YYYY." in opt.upper() or ".YY." in opt.upper()]
+			if dynamic_year_matches:
+				return dynamic_year_matches[0]
+		return None
+
 	dynamic_year_matches = [opt for opt in pool if ".YYYY." in opt.upper() or ".YY." in opt.upper()]
 	if dynamic_year_matches:
 		return dynamic_year_matches[0]
 
 	return pool[0]
+
+
+def validate_invoice_naming_series(stage: str, main_file_path: str, child_file_path: str | None = None, force_return: bool = False) -> list[str]:
+	"""Return error messages for any invoice years missing an explicit Naming Series on the target DocType."""
+	if stage in ("Sales Invoice", "Sales Return"):
+		target_doctype = "Sales Invoice"
+	elif stage in ("Purchase Invoice", "Purchase Return"):
+		target_doctype = "Purchase Invoice"
+	else:
+		return []
+
+	options = _get_naming_series_options(target_doctype)
+	if not options:
+		return [_("No Naming Series configured for {0}. Please configure Naming Series before importing.").format(_(target_doctype))]
+
+	main_headers, main_rows, _ch, child_rows = load_daftra_source(stage, main_file_path, child_file_path)
+	no_col, _party_col = _resolve_invoice_columns(stage, main_headers)
+	items_by_no: dict[str, list[dict[str, str]]] = {}
+	for item_row in child_rows:
+		items_by_no.setdefault(item_row.get("no", ""), []).append(item_row)
+
+	missing_pairs: set[tuple[str, bool]] = set()
+	for inv_row in main_rows:
+		posting_date = parse_date_str(inv_row.get("Date"))
+		if not posting_date or len(posting_date) < 4:
+			continue
+		inv_no = inv_row.get(no_col, "")
+		rel_items = items_by_no.get(inv_no, [])
+		is_ret = is_return_invoice_row(inv_row, rel_items, force_return=force_return)
+		if not _pick_naming_series_by_year(options, posting_date, is_return=is_ret):
+			missing_pairs.add((posting_date[:4], is_ret))
+
+	errors: list[str] = []
+	for yr, is_ret in sorted(missing_pairs):
+		kind = _("Return") if is_ret else _("Normal")
+		errors.append(
+			_("Missing Naming Series on {0} ({1}) for year {2}. Please add a naming series for {2} in Naming Series settings before importing.").format(
+				_(target_doctype), kind, yr
+			)
+		)
+	return errors
 
 
 def _ensure_fiscal_years(company: str, years: set[str]):
@@ -168,6 +218,10 @@ def import_items(main_file_path: str, child_file_path: str | None = None, skip_e
 	default_uom = _resolve_default_link(
 		"UOM", "Stock Settings", "stock_uom", ("Nos", "وحدة", "Unit", "Piece")
 	)
+	buying_price_list = (
+		frappe.db.get_single_value("Buying Settings", "buying_price_list")
+		or frappe.db.get_value("Price List", {"buying": 1, "enabled": 1}, "name")
+	)
 
 	imported = 0
 	skipped = 0
@@ -178,7 +232,8 @@ def import_items(main_file_path: str, child_file_path: str | None = None, skip_e
 	for idx, row in enumerate(rows, start=1):
 		if should_stop_cb and should_stop_cb():
 			break
-		code = (row.get("ProductCode") or row.get("Name") or "")[:140]
+		raw_code = (row.get("ProductCode") or "").strip()
+		code = (raw_code or row.get("Name") or "")[:140]
 		name = (row.get("Name") or code)[:140]
 		if not code:
 			failed += 1
@@ -191,7 +246,7 @@ def import_items(main_file_path: str, child_file_path: str | None = None, skip_e
 			})
 			continue
 
-		existing_docname = existing_map.get(code) or existing_names.get(name)
+		existing_docname = existing_map.get(code) if raw_code else (existing_map.get(code) or existing_names.get(name))
 		if existing_docname and skip_existing:
 			skipped += 1
 			if progress_cb and idx % 25 == 0:
@@ -225,6 +280,25 @@ def import_items(main_file_path: str, child_file_path: str | None = None, skip_e
 				doc.append("barcodes", {"barcode": barcode})
 
 			doc.save(ignore_permissions=True)
+
+			buy_price = flt(row.get("BuyPrice"), 4)
+			if buy_price > 0 and buying_price_list:
+				ip_name = frappe.db.get_value(
+					"Item Price",
+					{"item_code": doc.item_code, "price_list": buying_price_list, "buying": 1},
+					"name",
+				)
+				if ip_name:
+					frappe.db.set_value("Item Price", ip_name, "price_list_rate", buy_price)
+				else:
+					frappe.get_doc({
+						"doctype": "Item Price",
+						"item_code": doc.item_code,
+						"price_list": buying_price_list,
+						"buying": 1,
+						"price_list_rate": buy_price,
+					}).insert(ignore_permissions=True)
+
 			existing_map[code] = doc.name
 			existing_names[name] = doc.name
 			imported += 1
@@ -543,6 +617,10 @@ def import_invoices(
 	default_uom = _resolve_default_link(
 		"UOM", "Stock Settings", "stock_uom", ("Nos", "وحدة", "Unit", "Piece")
 	)
+	buying_price_list = (
+		frappe.db.get_single_value("Buying Settings", "buying_price_list")
+		or frappe.db.get_value("Price List", {"buying": 1, "enabled": 1}, "name")
+	)
 	template_rows = _get_tax_template_rows(template_doctype, tax_template or "")
 	invoice_years = {
 		d[:4]
@@ -611,8 +689,13 @@ def import_invoices(
 			doc.posting_date = posting_date
 			doc.due_date = posting_date
 			chosen_series = _pick_naming_series_by_year(naming_series_options, posting_date, is_return=is_ret)
-			if chosen_series:
-				doc.naming_series = chosen_series
+			if not chosen_series:
+				frappe.throw(
+					_("Missing Naming Series on {0} for year {1}. Please configure Naming Series before importing.").format(
+						_(target_doctype), posting_date[:4]
+					)
+				)
+			doc.naming_series = chosen_series
 			doc.currency = currency
 			doc.disable_rounded_total = 1
 			doc.ignore_pricing_rule = 1
