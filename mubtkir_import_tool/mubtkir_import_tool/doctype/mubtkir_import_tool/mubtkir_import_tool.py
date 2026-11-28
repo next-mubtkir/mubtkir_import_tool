@@ -389,12 +389,16 @@ class MubtkirImportTool(Document):
 				self.save(ignore_permissions=True)
 				frappe.db.commit()
 		except Exception as exc:
-			frappe.log_error(frappe.get_traceback(), f"Mubtkir Import Failed: {self.name}")
-			self.reload()
-			self.status = "Failed"
-			self.validation_summary = _("Fatal error: {0}").format(str(exc)[:300])
-			self.save(ignore_permissions=True)
-			frappe.db.commit()
+			if frappe.db.exists(self.doctype, self.name):
+				self.reload()
+				if frappe.cache().get_value(f"mubtkir_import_stop_{self.name}") or self.status == "Stopped on Stage Error":
+					self.status = "Stopped on Stage Error"
+				else:
+					frappe.log_error(frappe.get_traceback(), f"Mubtkir Import Failed: {self.name}")
+					self.status = "Failed"
+					self.validation_summary = _("Fatal error: {0}").format(str(exc)[:300])
+				self.save(ignore_permissions=True)
+				frappe.db.commit()
 		finally:
 			frappe.local.lang = prev_lang
 			frappe.flags.in_import = prev_in_import
