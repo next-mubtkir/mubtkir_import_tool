@@ -535,9 +535,9 @@ def _normalize_label(text: str) -> str:
 
 
 def _build_item_lookup() -> dict[str, str]:
-	"""Map both item_code and item_name (exact & normalized) to Item.name for fast O(1) lookup."""
+	"""Map active (non-disabled) item_code and item_name (exact & normalized) to Item.name."""
 	lookup: dict[str, str] = {}
-	for row in frappe.get_all("Item", fields=["name", "item_name"]):
+	for row in frappe.get_all("Item", filters={"disabled": 0}, fields=["name", "item_name"]):
 		lookup[row.name] = row.name
 		norm_code = _normalize_label(row.name)
 		if norm_code:
