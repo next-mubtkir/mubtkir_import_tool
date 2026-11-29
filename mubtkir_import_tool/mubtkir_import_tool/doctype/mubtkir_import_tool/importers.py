@@ -566,6 +566,8 @@ def import_invoices(
 	default_customer_group: str | None = None,
 	default_supplier_group: str | None = None,
 	max_records: int = 0,
+	start_idx: int = 0,
+	time_budget_cb=None,
 	progress_cb=None,
 	should_stop_cb=None,
 ) -> dict:
@@ -647,11 +649,19 @@ def import_invoices(
 	failed = 0
 	logs: list[dict] = []
 	total = len(main_rows)
+	next_row_idx = total
+	timed_out_batch = False
 
-	for idx, inv_row in enumerate(main_rows, start=1):
+	for idx, inv_row in enumerate(main_rows[start_idx:], start=start_idx + 1):
 		if should_stop_cb and should_stop_cb():
+			next_row_idx = idx - 1
+			break
+		if time_budget_cb and time_budget_cb():
+			timed_out_batch = True
+			next_row_idx = idx - 1
 			break
 		if max_records > 0 and imported >= max_records:
+			next_row_idx = idx - 1
 			break
 		inv_no = inv_row.get(no_col, "")
 		if skip_existing and inv_no in existing_map:
@@ -892,4 +902,12 @@ def import_invoices(
 				break
 
 	frappe.db.commit()
-	return {"total": total, "imported": imported, "skipped": skipped, "failed": failed, "logs": logs}
+	return {
+		"total": total,
+		"imported": imported,
+		"skipped": skipped,
+		"failed": failed,
+		"logs": logs,
+		"next_row_idx": next_row_idx,
+		"timed_out_batch": timed_out_batch,
+	}

@@ -3,6 +3,7 @@
 
 import os
 import re
+import time
 
 import frappe
 from frappe import _
@@ -19,6 +20,7 @@ from .importers import (
 )
 
 MAX_LOG_ROWS = 5000
+SOFT_TIME_BUDGET_SEC = 2400  # 40 minutes per batch to stay safely below 3600s RQ timeout
 
 
 class MubtkirImportTool(Document):
@@ -215,8 +217,8 @@ class MubtkirImportTool(Document):
 		"""Stop any running background import job if the import document is deleted."""
 		_signal_stop_job(self.name)
 
-	def run_import_job(self):
-		"""Background worker method executing stages in strict dependency order."""
+	def run_import_job(self, stage_idx: int = 0, row_idx: int = 0):
+		"""Background worker method executing stages in strict dependency order with auto-batch chaining."""
 		prev_lang = getattr(frappe.local, "lang", "en")
 		user_lang = (
 			frappe.db.get_value("User", self.modified_by, "language")
@@ -230,6 +232,8 @@ class MubtkirImportTool(Document):
 		prev_mute_emails = getattr(frappe.flags, "mute_emails", False)
 		frappe.flags.in_import = True
 		frappe.flags.mute_emails = True
+		chained_next = False
+		job_start = time.monotonic()
 
 		stage_field_map = {
 			"Item": "items_result",
@@ -244,15 +248,21 @@ class MubtkirImportTool(Document):
 		try:
 			stages = self._get_configured_stages()
 
-			total_imported = 0
-			total_skipped = 0
-			total_failed = 0
-			total_records = 0
-			summary_lines: list[str] = []
-			all_logs: list[dict] = []
+			is_continuation = stage_idx > 0 or row_idx > 0
+			total_imported = int(self.imported_records or 0) if is_continuation else 0
+			total_skipped = int(self.skipped_records or 0) if is_continuation else 0
+			total_failed = int(self.failed_records or 0) if is_continuation else 0
+			total_records = int(self.total_records or 0) if is_continuation else 0
+			summary_lines: list[str] = (
+				[l for l in (self.validation_summary or "").splitlines() if l.strip()]
+				if is_continuation
+				else []
+			)
 			stopped_early = False
 
-			for stage, main_path, child_path, force_ret in stages:
+			for cur_stage_idx in range(stage_idx, len(stages)):
+				stage, main_path, child_path, force_ret = stages[cur_stage_idx]
+				cur_row_idx = row_idx if cur_stage_idx == stage_idx else 0
 				if frappe.cache().get_value(f"mubtkir_import_stop_{self.name}"):
 					stopped_early = True
 					break
@@ -274,6 +284,9 @@ class MubtkirImportTool(Document):
 						return True
 					status = frappe.db.get_value(self.doctype, self.name, "status")
 					return status is None or status == "Stopped on Stage Error"
+
+				def time_budget_reached():
+					return (time.monotonic() - job_start) >= SOFT_TIME_BUDGET_SEC
 
 				if stage == "Item":
 					res = import_items(
@@ -317,6 +330,8 @@ class MubtkirImportTool(Document):
 						default_item_group=self.default_item_group,
 						default_supplier_group=self.default_supplier_group,
 						max_records=int(self.max_records_per_run or 0),
+						start_idx=cur_row_idx,
+						time_budget_cb=time_budget_reached,
 						progress_cb=publish_progress,
 						should_stop_cb=should_stop,
 					)
@@ -335,20 +350,24 @@ class MubtkirImportTool(Document):
 						default_item_group=self.default_item_group,
 						default_customer_group=self.default_customer_group,
 						max_records=int(self.max_records_per_run or 0),
+						start_idx=cur_row_idx,
+						time_budget_cb=time_budget_reached,
 						progress_cb=publish_progress,
 						should_stop_cb=should_stop,
 					)
 				else:
 					continue
 
-				total_records += res["total"]
+				if cur_row_idx == 0:
+					total_records += res["total"]
 				total_imported += res["imported"]
 				total_skipped += res["skipped"]
 				total_failed += res["failed"]
-				all_logs.extend(res["logs"])
 				stage_line = _("{0}: imported={1}, skipped={2}, failed={3}").format(
 					_(stage), res["imported"], res["skipped"], res["failed"]
 				)
+				if res.get("timed_out_batch"):
+					stage_line += f" (batch @{res['next_row_idx']}/{res['total']})"
 				summary_lines.append(stage_line)
 
 				# Persist per-stage progress & logs immediately so errors are visible right away
@@ -362,8 +381,8 @@ class MubtkirImportTool(Document):
 					self.skipped_records = total_skipped
 					self.failed_records = total_failed
 					self.validation_summary = "\n".join(summary_lines)
-					self.set("import_logs", [])
-					self._append_logs(all_logs)
+					if res["logs"]:
+						self._append_logs(res["logs"])
 					self.save(ignore_permissions=True)
 					frappe.db.commit()
 
@@ -377,6 +396,24 @@ class MubtkirImportTool(Document):
 				if should_stop() or (self.stop_on_stage_error and res["failed"] > 0):
 					stopped_early = True
 					break
+
+				if res.get("timed_out_batch") and int(self.max_records_per_run or 0) == 0:
+					next_r = res["next_row_idx"]
+					chained_next = True
+					frappe.enqueue_doc(
+						self.doctype,
+						self.name,
+						"run_import_job",
+						queue="long",
+						timeout=3600,
+						enqueue_after_commit=True,
+						job_id=f"mubtkir_import_{self.name}_s{cur_stage_idx}_r{next_r}",
+						deduplicate=True,
+						stage_idx=cur_stage_idx,
+						row_idx=next_r,
+					)
+					frappe.db.commit()
+					return
 
 			if frappe.db.exists(self.doctype, self.name):
 				self.reload()
@@ -403,11 +440,12 @@ class MubtkirImportTool(Document):
 			frappe.local.lang = prev_lang
 			frappe.flags.in_import = prev_in_import
 			frappe.flags.mute_emails = prev_mute_emails
-			frappe.publish_realtime(
-				"mubtkir_import_progress",
-				{"docname": self.name, "done": True},
-				user=self.modified_by,
-			)
+			if not chained_next:
+				frappe.publish_realtime(
+					"mubtkir_import_progress",
+					{"docname": self.name, "done": True},
+					user=self.modified_by,
+				)
 
 
 def _signal_stop_job(docname: str):
@@ -421,6 +459,12 @@ def _signal_stop_job(docname: str):
 		conn = get_redis_conn()
 		target_ids = {f"{frappe.local.site}::mubtkir_import_{docname}", f"mubtkir_import_{docname}"}
 		q = get_queue("long")
+		for jid in q.get_job_ids():
+			if jid in target_ids or f"{frappe.local.site}::mubtkir_import_" in jid or jid.startswith("mubtkir_import_"):
+				try:
+					q.remove(jid)
+				except Exception:
+					pass
 		for jid in StartedJobRegistry(queue=q).get_job_ids():
 			if jid in target_ids or f"{frappe.local.site}::mubtkir_import_" in jid or jid.startswith("mubtkir_import_"):
 				target_ids.add(jid)
